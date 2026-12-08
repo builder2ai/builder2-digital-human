@@ -1,6 +1,6 @@
 """Builder² 口播工作台（网页）：studio.cmd 打开，浏览器里点着用。
 1 形象和声音：照片自动裁好；工作形象独立保存服装与背景；岗位保存要讲的资料；录音做成你的声音。
-2 出片：竖屏口播 / 横屏课程 / 产品介绍，稿子自己写或按资料写，看一遍再生成。
+2 出片：竖屏口播 / 横屏课程 / 产品介绍 / 只出数字人，稿子自己写或按资料写，看一遍再生成。
 只在本机打开（127.0.0.1），别人连不进来。
 """
 import os
@@ -17,7 +17,7 @@ import studio_dress  # noqa: E402
 
 ROOT = studio.ROOT
 PORT = int(os.environ.get('STUDIO_PORT', '8290'))
-TEMPLATES = {'竖屏口播': 'short', '横屏课程': 'lesson', '产品介绍': 'product'}
+TEMPLATES = {'竖屏口播': 'short', '横屏课程': 'lesson', '产品介绍': 'product', '只出数字人': 'avatar'}
 NOTE = '大模型写的稿子可能会编细节或加资料里没有的评价，生成前请对照资料看一遍。'
 
 
@@ -201,7 +201,8 @@ def refresh_batch(role, look):
 BATCH_HELP = ('横屏课程：每条贴一节课的讲稿，第一行可以写「# 课名」，分页、标题和要点会自动排好（要用大模型）\n'
               '# 第 1 课：上班和工服\n这一节课要说的话……\n===\n# 第 2 课……\n\n'
               '已经按课件格式（## 页标题 / - 要点 / > 这一页要说的话）写好的，照原样用，不再自动排。\n\n'
-              '竖屏口播 / 产品介绍：每条这样写\n# 标题\n- 要点或卖点（最多三个）\n稿子写在这里\n===\n# 下一条……')
+              '竖屏口播 / 产品介绍：每条这样写\n# 标题\n- 要点或卖点（最多三个）\n稿子写在这里\n===\n# 下一条……\n\n'
+              '只出数字人：每条只要稿子，条与条之间一行 ===')
 
 
 def do_batch(role, kind, text, image, quality, look_id='', progress=gr.Progress()):
@@ -217,8 +218,9 @@ def do_batch(role, kind, text, image, quality, look_id='', progress=gr.Progress(
 
 
 def show_fields(kind):
-    return (gr.update(visible=kind != '横屏课程'), gr.update(visible=kind == '横屏课程'),
-            gr.update(visible=kind == '产品介绍'))
+    """only the boxes the chosen template uses; 只出数字人 needs nothing but the script"""
+    return (gr.update(visible=kind in ('竖屏口播', '产品介绍')), gr.update(visible=kind == '横屏课程'),
+            gr.update(visible=kind == '产品介绍'), gr.update(visible=kind == '只出数字人'))
 
 
 with gr.Blocks(title='Builder² 口播工作台', theme=gr.themes.Soft()) as app:
@@ -299,6 +301,9 @@ with gr.Blocks(title='Builder² 口播工作台', theme=gr.themes.Soft()) as app
                     lesson = gr.Textbox(label='课件：# 课名 / ## 页标题 / - 要点 / > 这一页要说的话', lines=14)
                 with gr.Group(visible=False) as g_product:
                     image = gr.Image(label='产品图', type='filepath')
+                g_avatar = gr.Markdown('**只出数字人**：只出说话的人（512×512，背景是工作形象原来的背景），'
+                                       '不加标题、要点和字幕；字幕单独给一个 .srt 文件。下载后放进剪映、PPT 或自己的模板里排版。'
+                                       '放在画面一角或一侧最清楚。', visible=False)
         make_btn = gr.Button('生成视频', variant='primary', size='lg')
         with gr.Row():
             video = gr.Video(label='成片')
@@ -350,7 +355,7 @@ with gr.Blocks(title='Builder² 口播工作台', theme=gr.themes.Soft()) as app
     write_btn.click(do_write, [role2, topic, chars], [script, note])
     pts_btn.click(do_points, [script, kind], [title, points])
     lesson_btn.click(do_lesson, [script, n_slides], lesson)
-    kind.change(show_fields, kind, [g_points, g_lesson, g_product])
+    kind.change(show_fields, kind, [g_points, g_lesson, g_product, g_avatar])
     make_btn.click(do_make, [role2, kind, script, title, points, lesson, image, quality, look2], [video, files, report])
     app.load(refresh_roles, role2, role2)
     app.load(load_material, role1, [role_txt, kb, face])

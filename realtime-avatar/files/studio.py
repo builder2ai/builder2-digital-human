@@ -1,9 +1,10 @@
 """Builder² 口播工作台的核心（studio_app.py 是网页界面，make_video.py 是命令行版）。
 
-一张照片 + 一段录音 + 稿子（或资料加题目）→ 带字幕的讲解视频，三种模板：
+一张照片 + 一段录音 + 稿子（或资料加题目）→ 带字幕的讲解视频，四种模板：
   竖屏口播  1080x1920：标题、数字人、字幕、三个要点依次出现
   横屏课程  1920x1080：一页页课件（标题和要点），数字人在右边小窗
   产品介绍  1920x1080：产品图、卖点，数字人在右边小窗
+  只出数字人 512x512：只有说话的人，不加标题、要点和字幕（字幕在 .srt 里），自己拿去排版
 数字人画面用 SoulX-FlashHead（快：Lite；清楚：Pro），声音用你的声音服务（tts\\tts_server.py），
 写稿用 settings.json 里的大模型。全部在本机跑（大模型可以放在另一台电脑上）。
 """
@@ -326,8 +327,42 @@ def _fit(path, w, h):
     return im.resize((int(im.width * s), int(im.height * s)), Image.LANCZOS)
 
 
+def _finish(tmp, audio24, lead, caps, out_mp4):
+    """put the voice (with `lead` seconds of silence first) on the silent video tmp, write the .srt next to out_mp4"""
+    wav = out_mp4.replace('.mp4', '.wav')
+    a48 = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'f32le', '-ar', str(mv.SR), '-ac', '1', '-i', '-', '-ar', str(SR_OUT),
+                          '-f', 'f32le', '-'], input=audio24.astype(np.float32).tobytes(), capture_output=True).stdout
+    a48 = np.frombuffer(a48, np.float32)
+    a48 = np.concatenate([np.zeros(int(lead * SR_OUT), np.float32), a48])
+    sf.write(wav, a48, SR_OUT, subtype='PCM_16')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', tmp, '-i', wav, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
+                    '-shortest', out_mp4], check=True)
+    os.remove(tmp)
+    os.remove(wav)
+    mv.srt([(a + lead, b + lead, x) for a, b, x in caps], out_mp4.replace('.mp4', '.srt'))
+    return out_mp4
+
+
+def compose_avatar(frames, audio24, caps, out_mp4):
+    """「只出数字人」: only her talking picture, at the size FlashHead draws it (512 square), with no title, points or
+    burnt-in caption, for people who lay the video out in their own editor (12-08, her call: the three templates are
+    fixed layouts). The captions come as the .srt next to it."""
+    n, h, w = frames.shape[:3]
+    tmp = out_mp4.replace('.mp4', '_v.mp4')
+    ff = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{w}x{h}', '-r',
+                           str(FPS), '-i', '-', '-c:v', 'libx264', '-crf', '16', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+                           tmp], stdin=subprocess.PIPE)
+    for fr in frames:
+        ff.stdin.write(np.ascontiguousarray(fr).tobytes())
+    ff.stdin.close()
+    ff.wait()
+    return _finish(tmp, audio24, 0.0, caps, out_mp4)
+
+
 def compose(kind, data, frames, audio24, caps, bounds, out_mp4):
-    """kind: short | lesson | product. Writes out_mp4 (+ .srt next to it)."""
+    """kind: short | lesson | product | avatar. Writes out_mp4 (+ .srt next to it)."""
+    if kind == 'avatar':
+        return compose_avatar(frames, audio24, caps, out_mp4)
     W, H = (1080, 1920) if kind == 'short' else (1920, 1080)
     lead = 2.0 if kind == 'lesson' else 0.0             # the lesson opens on a title card
     n = len(frames)
@@ -430,18 +465,7 @@ def compose(kind, data, frames, audio24, caps, bounds, out_mp4):
         ff.stdin.write(img.tobytes())
     ff.stdin.close()
     ff.wait()
-    wav = out_mp4.replace('.mp4', '.wav')
-    a48 = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'f32le', '-ar', str(mv.SR), '-ac', '1', '-i', '-', '-ar', str(SR_OUT),
-                          '-f', 'f32le', '-'], input=audio24.astype(np.float32).tobytes(), capture_output=True).stdout
-    a48 = np.frombuffer(a48, np.float32)
-    a48 = np.concatenate([np.zeros(int(lead * SR_OUT), np.float32), a48])
-    sf.write(wav, a48, SR_OUT, subtype='PCM_16')
-    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', tmp, '-i', wav, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
-                    '-shortest', out_mp4], check=True)
-    os.remove(tmp)
-    os.remove(wav)
-    mv.srt([(a + lead, b + lead, x) for a, b, x in caps], out_mp4.replace('.mp4', '.srt'))
-    return out_mp4
+    return _finish(tmp, audio24, lead, caps, out_mp4)
 
 
 # ---------------------------------------------------------------- 7 batch
@@ -454,6 +478,7 @@ def parse_batch(kind, text):
     as it is, or a plain script (optionally a first line '# 课名'), which batch() lays out as slides with the language
     model, the same step as the 「把稿子排成课件」 button (12-08: viewers paste scripts, nobody learns the format).
     竖屏口播 / 产品介绍: each part is '# 标题', '- 要点或卖点' lines (up to three), and the script as the other lines.
+    只出数字人: the same, but only the script is used ('# 标题' just names the file in the report).
     Returns a list of dicts for make()."""
     parts = [p.strip() for p in re.split(r'^\s*===\s*$', text or '', flags=re.M) if p.strip()]
     if not parts:
@@ -532,7 +557,7 @@ def batch(kind, role, text, image=None, quality='lite', progress=None, look_id=N
 
 # ---------------------------------------------------------------- 6 one call
 def make(kind, role, script=None, lesson=None, title='', points=None, image=None, quality='lite', progress=None, look_id=None):
-    """kind short/product need `script`; kind lesson needs `lesson` (the lesson text). Returns (mp4, report)."""
+    """kind short/product/avatar need `script`; kind lesson needs `lesson` (the lesson text). Returns (mp4, report)."""
     t0 = time.time()
     directory = scenario_dir(role)
     if not os.path.isdir(directory):
