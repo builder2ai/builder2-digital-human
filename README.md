@@ -5,6 +5,10 @@
 - 视频：YouTube 频道 https://www.youtube.com/@builder2ai ，第 1 期 https://www.youtube.com/watch?v=jbGZmQ7aktI
 - 王渔鱼是 AI 数字人，不是真人。视频里的人物、声音和画面都是 AI 生成的。
 
+## 口播工作台：让数字分身替你出片
+
+用一张自己的照片、一段十几秒的录音和稿子，在自己的 Windows 电脑上做产品介绍、培训课和竖屏口播视频，还能 AI 换装、批量出片、按资料实时回答问题。工具包下载、安装说明和示例资料在 [studio](studio/README.md)，源代码在 [realtime-avatar](realtime-avatar/README.md)。我们在一台 RTX 4090 笔记本（16 GB 显存）上测过。
+
 ## 古人说唱 MV（下集）：MiniMax H3 全家桶
 
 从一幅古画让苏东坡出道：用 MiniMax H3-Image 参考图生图，用 H3 / H3 Flash 图 + 音频生视频，再用 Claude Code 剪成 MV。三个 ComfyUI 工作流我们都跑通了，可以直接下载；模型下载地址、放哪个文件夹、参数和提示词模板都在 [h3-mv](h3-mv/README.md)。

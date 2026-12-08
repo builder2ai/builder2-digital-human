@@ -1,0 +1,333 @@
+diff --git a/src/chat_engine/core/stream_manager.py b/src/chat_engine/core/stream_manager.py
+index 7da3364..62370db 100644
+--- a/src/chat_engine/core/stream_manager.py
++++ b/src/chat_engine/core/stream_manager.py
+@@ -384,8 +384,8 @@ class ChatStream:
+ 
+ 
+ class StreamStorage:
+-    def __init__(self, 
+-                 recycle_ttl: float = 10.0,
++    def __init__(self,
++                 recycle_ttl: float = 60.0,  # Builder² patch: was 10.0, see StreamManager
+                  cleanup_interval: float = 1.0):
+         """
+         Initialize stream storage with configurable lifecycle parameters.
+@@ -870,8 +870,11 @@ class ChatStreamer:
+ 
+ 
+ class StreamManager:
++    # Builder² patch: recycle_ttl 10 s -> 60 s. The Qwen3-TTS handler voices a whole answer before handing it on
++    # (buffer_answer); with voice-check retries that can take 15 s or more, and with 10 s the LLM text stream was
++    # already recycled, the answer was dropped ("No current stream") and the session stopped answering.
+     def __init__(self, signal_manager: SignalManager,
+-                 recycle_ttl: float = 10.0,
++                 recycle_ttl: float = 60.0,
+                  cleanup_interval: float = 1.0):
+         """
+         Initialize stream manager.
+diff --git a/src/handlers/avatar/flashhead/avatar_handler_flashhead.py b/src/handlers/avatar/flashhead/avatar_handler_flashhead.py
+index 140ce37..e0affc9 100644
+--- a/src/handlers/avatar/flashhead/avatar_handler_flashhead.py
++++ b/src/handlers/avatar/flashhead/avatar_handler_flashhead.py
+@@ -295,6 +295,7 @@ class HandlerAvatarFlashHead(HandlerBase):
+             infer_params=copy.deepcopy(self.infer_params),
+             output_audio_sample_rate=handler_config.output_audio_sample_rate,
+             idle_noise_amplitude=handler_config.idle_noise_amplitude,
++            lip_delay_frames=handler_config.lip_delay_frames,   # Builder² patch
+         )
+ 
+         context = FlashHeadContext(
+@@ -305,6 +306,38 @@ class HandlerAvatarFlashHead(HandlerBase):
+         context.config = handler_config
+ 
+         callbacks = context._build_callbacks()
++        if handler_config.rtc_video_delay_frames > 0:
++            # Builder² patch: the browser shows each video frame on arrival, while its audio jitter buffer and the
++            # output device add latency, so the mouth can still look early after lip_delay_frames. Delay only the
++            # frames sent to the browser; the recorder below taps the undelayed frames, so recordings stay in
++            # sync. Tune by eye: 5 frames = 0.2 s at 25 fps.
++            from collections import deque as _deque
++            _rtc_video = callbacks.on_video_frame
++
++            def delayed_video(frame, _fifo=_deque(), _n=handler_config.rtc_video_delay_frames, _f=_rtc_video):
++                _fifo.append(frame)
++                if len(_fifo) <= _n:
++                    _f(_fifo[0])          # hold the first frame until the delay line is full
++                else:
++                    _f(_fifo.popleft())
++
++            callbacks.on_video_frame = delayed_video
++        if handler_config.record_dir:
++            # Builder² patch: tap the emitted frames/audio into a session recording (flashhead_recorder.py)
++            from handlers.avatar.flashhead.flashhead_recorder import FlashHeadRecorder
++            context.recorder = FlashHeadRecorder(handler_config.record_dir, handler_config.fps,
++                                                 handler_config.output_audio_sample_rate)
++            _video, _audio = callbacks.on_video_frame, callbacks.on_audio_frame
++
++            def on_video_frame(frame, _rec=context.recorder, _f=_video):
++                _rec.video(frame)
++                _f(frame)
++
++            def on_audio_frame(audio, _rec=context.recorder, _f=_audio):
++                _rec.audio(audio)
++                _f(audio)
++
++            callbacks.on_video_frame, callbacks.on_audio_frame = on_video_frame, on_audio_frame
+         processor.set_callbacks(callbacks)
+ 
+         logger.info(f"FlashHead context created for session {session_context.session_info.session_id}")
+@@ -446,6 +479,9 @@ class HandlerAvatarFlashHead(HandlerBase):
+             if context.processor is not None:
+                 context.processor.stop()
+                 context.processor.set_callbacks(None)
++            if getattr(context, 'recorder', None) is not None:
++                context.recorder.close()
++                context.recorder = None
+             context.clear()
+             logger.info(f"FlashHead: Context destroyed for session {context.session_id}")
+ 
+diff --git a/src/handlers/avatar/flashhead/flashhead_config.py b/src/handlers/avatar/flashhead/flashhead_config.py
+index be42281..cf4271f 100644
+--- a/src/handlers/avatar/flashhead/flashhead_config.py
++++ b/src/handlers/avatar/flashhead/flashhead_config.py
+@@ -54,4 +54,19 @@ class FlashHeadConfig(HandlerBaseConfigModel, BaseModel):
+                     "Set to 0.0 to use pure silence.",
+     )
+     debug: bool = Field(default=False, description="Enable debug logging.")
++    lip_delay_frames: int = Field(
++        default=0,
++        description="Builder² patch: delay speech frames by N frames against their audio; live "
++                    "streaming opened the mouth ~10 frames before the sound (see flashhead_processor.py).",
++    )
++    rtc_video_delay_frames: int = Field(
++        default=0,
++        description="Builder² patch: extra delay for the video sent to the browser only (the "
++                    "recording is not delayed); compensates browser audio buffering / output-device latency.",
++    )
++    record_dir: str = Field(
++        default="",
++        description="Builder² patch: if set, every session's avatar video + audio is recorded "
++                    "to <record_dir>/live_<time>.mp4 (see flashhead_recorder.py).",
++    )
+     # concurrent_limit is inherited from HandlerBaseConfigModel and auto-injected by ChatEngine
+diff --git a/src/handlers/avatar/flashhead/flashhead_processor.py b/src/handlers/avatar/flashhead/flashhead_processor.py
+index 2b5fc88..bcc1705 100644
+--- a/src/handlers/avatar/flashhead/flashhead_processor.py
++++ b/src/handlers/avatar/flashhead/flashhead_processor.py
+@@ -58,10 +58,17 @@ class FlashHeadProcessor:
+         output_audio_sample_rate: int = 24000,
+         idle_noise_amplitude: float = 0.003,
+         callbacks: Optional[FlashHeadProcessorCallbacks] = None,
++        lip_delay_frames: int = 0,
+     ):
+         self.pipeline = pipeline
+         self.infer_params = infer_params
+         self.callbacks = callbacks
++        # Builder² patch: in live streaming the mouth opened about 10 frames (0.4 s) before the sound (measured
++        # on session recordings at answer onsets; offline 'once' mode is in sync). Speech frames are delayed by
++        # this many frames against their audio: each speech starts by holding its first frame, and the last
++        # frames are played out with silent audio. 0 = stock behaviour.
++        self._lip_delay = max(0, int(lip_delay_frames))
++        self._lip_fifo: deque = deque()
+         self._idle_noise_amplitude = idle_noise_amplitude
+         self._breath_phase = 0.0
+ 
+@@ -160,6 +167,7 @@ class FlashHeadProcessor:
+ 
+         if not was_speaking:
+             self._speech_start_pending = True
++            self._lip_fifo.clear()   # Builder² patch: no frames carried over from a superseded answer
+             # Drain idle frames from queue so speech frames play immediately
+             drained = 0
+             temp = []
+@@ -227,6 +235,8 @@ class FlashHeadProcessor:
+                 )
+                 self._pending_audio = np.array([], dtype=np.float32)
+                 self._pending_original_audio = np.array([], dtype=np.float32)
++            elif not self._interrupted and self._lip_fifo:
++                self._flush_lip_fifo(speech_id)   # Builder² patch: delayed frames close the speech
+             elif not self._interrupted:
+                 # No pending audio left but speech ended -- queue an end marker
+                 self._output_queue.put(FrameQueueItem(
+@@ -310,6 +320,21 @@ class FlashHeadProcessor:
+ 
+             is_last = (i == n_frames - 1) and end_of_speech
+ 
++            if self._lip_delay > 0:
++                # Builder² patch: pair this audio with the frame from _lip_delay frames earlier
++                if not self._lip_fifo:
++                    self._lip_fifo.extend([frame_bgr] * self._lip_delay)
++                self._lip_fifo.append(frame_bgr)
++                self._output_queue.put(FrameQueueItem(
++                    video_frame=self._lip_fifo.popleft(),
++                    audio_segment=audio_seg,
++                    speech_id=speech_id,
++                    end_of_speech=False,
++                ))
++                if is_last:
++                    self._flush_lip_fifo(speech_id)
++                continue
++
+             self._output_queue.put(FrameQueueItem(
+                 video_frame=frame_bgr,
+                 audio_segment=audio_seg,
+@@ -317,6 +342,19 @@ class FlashHeadProcessor:
+                 end_of_speech=is_last,
+             ))
+ 
++    def _flush_lip_fifo(self, speech_id: str):
++        """Builder² patch: play out the delayed speech frames with silent audio (keeps audio/video PTS in step);
++        the last one carries end_of_speech."""
++        silence = np.zeros(self._original_audio_per_frame, dtype=np.float32)
++        while self._lip_fifo:
++            frame = self._lip_fifo.popleft()
++            self._output_queue.put(FrameQueueItem(
++                video_frame=frame,
++                audio_segment=silence,
++                speech_id=speech_id,
++                end_of_speech=not self._lip_fifo,
++            ))
++
+     def _idle_inference_worker(self):
+         """Background thread: generates idle animation frames with silent audio.
+ 
+@@ -527,6 +565,7 @@ class FlashHeadProcessor:
+         # Clear pending audio
+         self._pending_audio = np.array([], dtype=np.float32)
+         self._pending_original_audio = np.array([], dtype=np.float32)
++        self._lip_fifo.clear()   # Builder² patch
+ 
+         # Reset audio deque to silence so idle inference won't produce
+         # frames driven by residual speech audio.
+diff --git a/src/handlers/llm/openai_compatible/llm_handler_openai_compatible.py b/src/handlers/llm/openai_compatible/llm_handler_openai_compatible.py
+index 11a5e80..604cea8 100644
+--- a/src/handlers/llm/openai_compatible/llm_handler_openai_compatible.py
++++ b/src/handlers/llm/openai_compatible/llm_handler_openai_compatible.py
+@@ -28,6 +28,12 @@ class LLMConfig(HandlerBaseConfigModel, BaseModel):
+     api_url: str = Field(default=None)
+     enable_video_input: bool = Field(default=False)
+     history_length: int = Field(default=20)
++    # Builder² patch: extra request fields, e.g. {"reasoning_effort": "none"} to turn off
++    # qwen3.5 thinking on Ollama (first token 9.7 s -> 0.05 s)
++    extra_body: Optional[dict] = Field(default=None)
++    # Builder² patch: Ollama unloads an idle model after 5 min and reloading takes longer than the stock 5 s timeout
++    timeout: float = Field(default=5.0)
++    warm_up: bool = Field(default=False)
+ 
+ 
+ class LLMContext(HandlerContext):
+@@ -100,12 +106,25 @@ class HandlerLLM(HandlerBase, ABC):
+         context.api_url = handler_config.api_url
+         context.enable_video_input = handler_config.enable_video_input
+         context.history = ChatHistory(history_length=handler_config.history_length)
+-        context.client =    OpenAI(  
++        context.extra_body = handler_config.extra_body
++        context.client =    OpenAI(
+             # 若没有配置环境变量，请用百炼API Key将下行替换为：api_key="sk-xxx",
+             api_key=context.api_key,
+             base_url=context.api_url,
+-            timeout=5.0,  # 30秒超时，避免 API 无响应时阻塞整个系统
++            timeout=handler_config.timeout,  # Builder² patch: was a fixed 5.0
+         )
++        if handler_config.warm_up:
++            # Builder² patch: load the model in the background when a session opens, so the first reply is quick
++            import threading
++
++            def _warm(client=context.client, model=context.model_name, extra=context.extra_body):
++                try:
++                    client.chat.completions.create(model=model, messages=[{'role': 'user', 'content': 'hi'}],
++                                                   max_tokens=1, extra_body=extra)
++                    logger.info('llm warm-up done')
++                except Exception as e:  # noqa: BLE001
++                    logger.warning(f'llm warm-up failed: {e}')
++            threading.Thread(target=_warm, daemon=True).start()
+         return context
+     
+     def start_context(self, session_context, handler_context):
+@@ -158,7 +177,8 @@ class HandlerLLM(HandlerBase, ABC):
+                     context.system_prompt,
+                 ] + current_content,
+                 stream=True,
+-                stream_options={"include_usage": True}
++                stream_options={"include_usage": True},
++                extra_body=getattr(context, 'extra_body', None),
+             )
+             context.current_image = None
+             context.input_texts = ''
+diff --git a/src/handlers/tts/edgetts/tts_handler_edgetts.py b/src/handlers/tts/edgetts/tts_handler_edgetts.py
+index 1b80f45..18c7e6f 100644
+--- a/src/handlers/tts/edgetts/tts_handler_edgetts.py
++++ b/src/handlers/tts/edgetts/tts_handler_edgetts.py
+@@ -110,7 +110,10 @@ class HandlerTTS(HandlerBase, ABC):
+             text = re.sub(r"<\|.*?\|>", "", text)
+             context.input_text += self.filter_text(text)
+ 
+-        text_end = inputs.data.get_meta("avatar_text_end", False)
++        # Builder² patch: the engine marks the LLM's last chunk with is_last_data (as the CosyVoice
++        # handlers read it); the "avatar_text_end" meta is never set any more, so the TTS stream never finished,
++        # FlashHead kept CLIENT_PLAYBACK open and the session stopped listening after the first answer.
++        text_end = inputs.is_last_data or inputs.data.get_meta("avatar_text_end", False)
+         if not text_end:
+             sentences = re.split(r'(?<=[,.~!?，。！？])', context.input_text)
+             if len(sentences) > 1:  # 至少有一个完整句子
+diff --git a/src/handlers/vad/silerovad/vad_handler_silero.py b/src/handlers/vad/silerovad/vad_handler_silero.py
+index 8e5593f..44e762d 100644
+--- a/src/handlers/vad/silerovad/vad_handler_silero.py
++++ b/src/handlers/vad/silerovad/vad_handler_silero.py
+@@ -1,6 +1,7 @@
+ import enum
+ import math
+ import os
++import time
+ from abc import ABC
+ from typing import cast, Dict, Optional, Tuple
+ 
+@@ -39,6 +40,10 @@ class SileroVADConfigModel(HandlerBaseConfigModel, BaseModel):
+     # POST_END 能量检测阈值（dB），作为 VAD 模型的备份检测
+     # 当音频能量超过此阈值时，即使 VAD 模型没检测到语音，也认为有语音活动
+     post_end_energy_threshold: float = Field(default=-35, description="POST_END 期间能量检测阈值（dB），高于此值认为有语音")
++    # Builder² patch: keep the mic closed this long after the server's CLIENT_PLAYBACK STREAM_END. The browser
++    # is still playing the last 1-2 s then, and on laptop speakers the tail of the answer came back through the
++    # mic as a new "question". 0 = stock behaviour.
++    playback_tail_ms: int = Field(default=0)
+ 
+ 
+ class SpeakingStatus(enum.Enum):
+@@ -67,6 +72,7 @@ class HumanAudioVADContext(HandlerContext):
+         # Input enabled state (controlled by CLIENT_PLAYBACK STREAM_BEGIN/END signals)
+         # In simplex mode: disabled on playback STREAM_BEGIN, re-enabled on playback STREAM_END
+         self.input_enabled: bool = True
++        self.reenable_at: float = 0.0  # Builder² patch: monotonic time at which input reopens after playback (tail)
+ 
+         self.model_state: Optional[np.ndarray] = None
+         self.slice_context: Optional[SliceContext] = None
+@@ -430,6 +436,10 @@ class HandlerAudioVAD(HandlerBase, ABC):
+         context = cast(HumanAudioVADContext, context)
+         output_definition = output_definitions.get(ChatDataType.HUMAN_AUDIO).definition
+         
++        if not context.input_enabled and context.reenable_at and time.monotonic() >= context.reenable_at:
++            context.input_enabled = True   # Builder² patch: playback tail over
++            context.reenable_at = 0.0
++            logger.debug("VAD input enabled after playback tail")
+         # POST_END 状态下需要继续处理音频进行监控，不受播放状态限制
+         if not context.input_enabled and context.speaking_status != SpeakingStatus.POST_END:
+             return
+@@ -597,10 +607,16 @@ class HandlerAudioVAD(HandlerBase, ABC):
+ 
+         is_playback_stream = (signal.related_stream is not None
+                               and signal.related_stream.data_type == ChatDataType.CLIENT_PLAYBACK)
+-        if is_playback_stream and signal.type in (ChatSignalType.STREAM_END, ChatSignalType.STREAM_CANCEL):
++        tail = getattr(context.config, 'playback_tail_ms', 0) or 0
++        if is_playback_stream and signal.type == ChatSignalType.STREAM_END and tail > 0:
++            context.reenable_at = time.monotonic() + tail / 1000.0   # Builder² patch: reopen after the browser tail
++            logger.debug(f"VAD input reopens in {tail} ms (CLIENT_PLAYBACK STREAM_END from {signal.source_name})")
++        elif is_playback_stream and signal.type in (ChatSignalType.STREAM_END, ChatSignalType.STREAM_CANCEL):
+             context.input_enabled = True
++            context.reenable_at = 0.0
+             logger.debug(f"VAD input enabled by CLIENT_PLAYBACK {signal.type.value} from {signal.source_name}")
+         elif is_playback_stream and signal.type == ChatSignalType.STREAM_BEGIN:
++            context.reenable_at = 0.0
+             context.input_enabled = False
+             logger.debug(f"VAD input disabled by CLIENT_PLAYBACK STREAM_BEGIN from {signal.source_name}")
+         elif signal.type == ChatSignalType.STREAM_END and not is_playback_stream and signal.is_candidate:

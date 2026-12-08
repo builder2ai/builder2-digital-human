@@ -1,0 +1,71 @@
+# Builder² real-time avatar: base config. scenarios\make_scenario.py fills in the prompt, face, LLM and recording
+# folder for one scenario and writes config\scene_<name>.yaml. Edit settings.json and the scenario files, not this.
+default:
+  logger:
+    log_level: "INFO"
+  service:
+    host: "127.0.0.1"   # this PC only; other devices on the network cannot connect
+    port: 8282
+    cert_file: "ssl_certs/localhost.crt"
+    cert_key: "ssl_certs/localhost.key"
+  chat_engine:
+    model_root: "models"
+    concurrent_limit: 1
+    handler_search_path:
+      - "src/handlers"
+    handler_configs:
+      RtcClient:
+        module: client/rtc_client/client_handler_rtc
+        connection_ttl: 3600
+      InterruptHandler:
+        module: logic/interrupt/interrupt_handler
+      SileroVad:
+        module: vad/silerovad/vad_handler_silero
+        speaking_threshold: 0.5
+        start_delay: 2048
+        # 12800 samples = 0.8 s of silence ends a question (shorter values split longer questions in two)
+        end_delay: 12800
+        buffer_look_back: 5000
+        speech_padding: 512
+        # keep the mic closed 2.5 s after an answer, so laptop speakers don't feed the answer back as a question
+        playback_tail_ms: 2500
+      SenseVoice:
+        enabled: True
+        module: asr/sensevoice/asr_handler_sensevoice
+        model_name: "iic/SenseVoiceSmall"
+      Qwen3TTS_Local:
+        enabled: True
+        module: tts/qwen3tts_local/tts_handler_qwen3tts_local
+        api_url: "http://127.0.0.1:8283/tts"
+        sample_rate: 24000
+        buffer_answer: true
+        comma_cut_chars: 30
+      LLMOpenAICompatible:
+        enabled: True
+        module: llm/openai_compatible/llm_handler_openai_compatible
+        model_name: "qwen3.6:35b"
+        enable_video_input: False
+        history_length: 20
+        system_prompt: ""
+        api_url: "http://127.0.0.1:11434/v1"
+        api_key: "ollama"
+        extra_body:
+          reasoning_effort: "none"   # no thinking step: the first words come much sooner
+        timeout: 60
+        warm_up: true
+      FlashHead:
+        module: avatar/flashhead/avatar_handler_flashhead
+        ckpt_dir: "models/SoulX-FlashHead-1_3B"
+        wav2vec_dir: "models/wav2vec2-base-960h"
+        model_type: "lite"
+        cond_image_path: "resource/avatar/flashhead/girl.png"
+        fps: 25
+        base_seed: 42
+        use_face_crop: false
+        debug: false
+        idle_noise_amplitude: 0.003
+        # live streaming opens the mouth about 10 frames early; recordings are in sync with 10
+        lip_delay_frames: 10
+        # extra delay for the browser picture only; raise it if the mouth still looks early on your speakers
+        rtc_video_delay_frames: 5
+        record_dir: ""

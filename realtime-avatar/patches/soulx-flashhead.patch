@@ -1,0 +1,19 @@
+diff --git a/flash_head/src/pipeline/flash_head_pipeline.py b/flash_head/src/pipeline/flash_head_pipeline.py
+index 6d0b757..b8f1c40 100644
+--- a/flash_head/src/pipeline/flash_head_pipeline.py
++++ b/flash_head/src/pipeline/flash_head_pipeline.py
+@@ -13,7 +13,13 @@ from transformers import Wav2Vec2FeatureExtractor
+ from flash_head.src.modules.flash_head_model import WanModelAudioProject
+ from flash_head.audio_analysis.wav2vec2 import Wav2Vec2Model
+ from flash_head.utils.utils import match_and_blend_colors_torch, resize_and_centercrop
+-from flash_head.utils.facecrop import process_image
++
++
++def process_image(*args, **kwargs):
++    # Builder² patch: lazy import, so mediapipe is only needed with use_face_crop=True.
++    # OpenAvatarChat's handler always passes False (it crops on its own), so mediapipe need not be installed.
++    from flash_head.utils.facecrop import process_image as _process_image
++    return _process_image(*args, **kwargs)
+ 
+ # compile models to speedup inference
+ COMPILE_MODEL = True
