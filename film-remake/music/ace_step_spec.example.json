@@ -1,0 +1,16 @@
+{
+  "_说明": "ACE-Step 1.5 纯器乐配乐的参数示例。caption 只写乐器、速度、调式、情绪走向，不写片名和作曲者的名字。我们先让能听音频的模型描述参考配乐（乐器、拍号、速度、调式、结构），再照着写。",
+  "candidates": [
+    {
+      "id": "m1",
+      "seed": 11,
+      "caption": "Intimate instrumental, no vocals. Fingerpicked nylon-string acoustic guitar carries the piece, with a warm upright bass, hand percussion (muted wooden knocks, soft claps) and sustained bowed strings. Quiet start, slowly building, a soft final chord. Melancholy, restrained, nostalgic.",
+      "lyrics": "[Instrumental]",
+      "bpm": 76,
+      "keyscale": "A minor",
+      "timesignature": "6",
+      "duration": 114,
+      "lm_negative_prompt": "vocals, singing, lyrics, rap, spoken words, electronic synthesizer, drum kit, distortion, dubstep, pop"
+    }
+  ]
+}
